@@ -1808,6 +1808,11 @@
       else if (a.k === 'choose') C.choose(g, a.pid, a.rid);
       else if (a.k === 'act') { if (!g.pending || g.pending.pid !== a.pid) return; C.act(g, a.a); }
       else if (a.k === 'next') { if (g.phase === 'raceEnd') C.beginChoose(g); else return; }
+      else if (a.k === 'drop') { // quem saiu vira bot e a partida segue
+        const p = g.players[a.pid]; if (!p || p.bot) return;
+        p.bot = true; p.level = 'esperto';
+        toast(`${p.name} saiu da partida. Um bot joga no lugar.`);
+      }
     } catch (err) { console.warn('ação ignorada', a, err.message); return; }
     route();
   }
@@ -2519,7 +2524,20 @@
       kind: 'fb',
       me: () => uid,
       exists: async () => (await D.get(R('jogadores'))).exists(),
-      setMe: info => { const r = R('jogadores/' + uid); D.onDisconnect(r).remove(); return D.set(r, Object.assign({}, info, { t: D.serverTimestamp() })); },
+      // entra na sala e pede ao servidor para tirar o jogador se a conexão cair;
+      // se a internet voltar, grava de novo (o servidor já tinha tirado) mantendo a ordem de chegada
+      setMe: async info => {
+        const r = R('jogadores/' + uid);
+        await D.onDisconnect(r).remove();
+        await D.set(r, Object.assign({}, info, { t: D.serverTimestamp() }));
+        const t = ((await D.get(r)).val() || {}).t || Date.now();
+        let primeira = true;
+        off.push(D.onValue(D.ref(db, '.info/connected'), s => {
+          if (!s.val()) return;
+          if (primeira) { primeira = false; return; }
+          D.onDisconnect(r).remove().then(() => D.set(r, Object.assign({}, info, { t }))).catch(() => {});
+        }));
+      },
       onPlayers: cb => off.push(D.onValue(R('jogadores'), s => { const v = s.val() || {}; cb(Object.entries(v).sort((a, b) => (a[1].t || 0) - (b[1].t || 0)).map(([k, x]) => Object.assign({ peer: k, me: k === uid }, x))); })),
       start: d => D.set(R('inicio'), { dados: JSON.stringify(d), host: uid, t: D.serverTimestamp() }),
       onStart: cb => off.push(D.onValue(R('inicio'), s => { const v = s.val(); if (v && v.dados) cb(JSON.parse(v.dados), v.host); })),
@@ -2558,10 +2576,10 @@
       if (T && T.kind === 'fb' && host && await T.exists()) { code = makeCode(); T.leave(); T = await fbTransport(code); }
     } catch (e) { console.error(e); T = null; if (/permission/i.test(String(e && e.message))) { netMsg('O online deste jogo ainda não foi liberado no servidor. Enquanto isso, jogue no mesmo aparelho ou com o dado de verdade.'); return; } }
     if (!T) { netMsg('Não deu para conectar ao servidor do jogo. Confira a internet e tente de novo.'); return; }
-    Object.assign(NET, { on: true, T, code, host, seq: 0, log: [], buf: {}, started: false, startMsg: null, hostPeer: null, myPeer: T.me(), bots: 0, players: [] });
+    Object.assign(NET, { on: true, T, code, host, seq: 0, log: [], buf: {}, started: false, startMsg: null, hostPeer: null, myPeer: T.me(), bots: 0, players: [], saindo: {}, semHost: null });
     try { await T.setMe({ name: NET.name, host, v: 1 }); }
     catch (e) { console.error(e); netLeave(); netMsg('O online deste jogo ainda não foi liberado no servidor. Enquanto isso, jogue no mesmo aparelho ou com o dado de verdade.'); return; }
-    T.onPlayers(list => { NET.players = list; NET.myPeer = NET.myPeer || T.me(); if (!NET.started) renderLobby(); else if (NET.host && T.kind === 'room') netResendStart(); });
+    T.onPlayers(list => { NET.players = list; NET.myPeer = NET.myPeer || T.me(); if (!NET.started) renderLobby(); else { if (NET.host && T.kind === 'room') netResendStart(); netWatchPlayers(); } });
     T.onStart((d, hp) => { if (NET.host || NET.started) return; NET.hostPeer = hp; NET.myPeer = NET.myPeer || T.me(); netStart(d); });
     T.onAct((seq, a, peer) => { if (NET.host) return; if (T.kind === 'room' && peer !== NET.hostPeer) return; netReceive({ seq, a }); });
     T.onReq((a, from) => { if (!NET.host || !g) return; if (validFrom(a, from, false)) hostCommit(a); });
@@ -2571,6 +2589,8 @@
   function netLeave() {
     if (NET.T) { try { NET.T.leave(); } catch (e) {} }
     clearInterval(NET.gapTimer);
+    Object.values(NET.saindo || {}).forEach(clearTimeout); NET.saindo = {};
+    clearTimeout(NET.semHost); NET.semHost = null;
     NET.on = false; NET.T = null; NET.started = false;
   }
   function renderLobby() {
@@ -2605,11 +2625,46 @@
     newGame(data.players.map(p => ({ name: String(p.name).slice(0, 12), bot: !!p.bot, level: 'esperto', color: p.color, peer: p.peer })), data.seed | 0);
     if (!NET.host && NET.T.kind === 'room') NET.gapTimer = setInterval(netCheckGap, 1500);
   }
+  // ---------- quem saiu ou caiu no meio da partida ----------
+  // Anfitrião: espera SAIDA_MS (queda rápida de internet) e, se a pessoa não voltar, um bot assume o lugar dela.
+  // Convidado: se o anfitrião sumir pelo mesmo tempo, a partida acaba com aviso (só ele conduz o jogo).
+  const SAIDA_MS = 20000;
+  function netWatchPlayers() {
+    if (!NET.on || !NET.started || !g) return;
+    const aqui = new Set((NET.players || []).map(p => p.peer));
+    if (NET.host) {
+      g.players.forEach(p => {
+        if (p.bot || !p.peer || p.peer === NET.myPeer) return;
+        if (aqui.has(p.peer)) {
+          if (NET.saindo[p.peer]) { clearTimeout(NET.saindo[p.peer]); delete NET.saindo[p.peer]; toast(`${p.name} voltou!`); }
+          return;
+        }
+        if (NET.saindo[p.peer]) return;
+        toast(`${p.name} caiu. Esperando voltar...`);
+        NET.saindo[p.peer] = setTimeout(() => {
+          delete NET.saindo[p.peer];
+          if (!NET.on || !g || p.bot || (NET.players || []).some(x => x.peer === p.peer)) return;
+          hostCommit({ k: 'drop', pid: p.id });
+        }, SAIDA_MS);
+      });
+    } else if (NET.hostPeer && !aqui.has(NET.hostPeer)) {
+      if (!NET.semHost) {
+        toast('O anfitrião caiu. Esperando voltar...');
+        NET.semHost = setTimeout(() => {
+          NET.semHost = null;
+          if (!NET.on || (NET.players || []).some(x => x.peer === NET.hostPeer)) return;
+          goMenu();
+          toast('O anfitrião saiu e a partida terminou.');
+        }, SAIDA_MS);
+      }
+    } else if (NET.semHost) { clearTimeout(NET.semHost); NET.semHost = null; toast('O anfitrião voltou!'); }
+  }
   function netResendStart() { if (NET.host && NET.startMsg && NET.T) NET.T.start(NET.startMsg); }
   // o anfitrião confere se quem pediu é dono do jogador
   function validFrom(a, peer, self) {
     if (!g || !a || typeof a.k !== 'string') return false;
     if (a.k === 'next') return self;
+    if (a.k === 'drop') return false; // só o anfitrião tira quem saiu (direto, sem pedido)
     const p = g.players[a.pid]; if (!p) return false;
     if (p.bot) return self;
     return p.peer === peer;
